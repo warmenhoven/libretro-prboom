@@ -60,6 +60,14 @@ dbool P_TryMove(mobj_t *thing, fixed_t x, fixed_t y, dbool dropoff);
 dbool P_TeleportMove(mobj_t *thing, fixed_t x, fixed_t y,dbool boss);
 void    P_SlideMove(mobj_t *mo);
 dbool P_CheckSight(mobj_t *t1, mobj_t *t2);
+/* the level's lines as the sight is checked against them: made at its load */
+#ifndef MEMORY_LOW
+void P_InitSight(void);
+void P_FreeSight(void);
+#else
+#define P_InitSight() ((void)0)
+#define P_FreeSight() ((void)0)
+#endif
 void    P_UseLines(player_t *player);
 
 // killough 8/2/98: add 'mask' argument to prevent friends autoaiming at others

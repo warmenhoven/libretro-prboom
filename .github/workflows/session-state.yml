@@ -41,10 +41,11 @@ jobs:
           make -C tests/sc88 check
           make -C tests/sc55_flush check
 
-      - name: Sound lanes
+      - name: Sound lanes, and the monsters' lines of sight
         run: |
           make -C tests/sound_unit check
           make -C tests/opl check
+          make -C tests/sight check
           make -C tests/sound check IWAD=$PWD/tests/load_no_frame/freedoom1.wad
 
       - name: A loaded state plays on as the saved run did
@@ -67,6 +68,11 @@ jobs:
           make -C tests/sound_unit clean
           make -C tests/opl all CC=x86_64-w64-mingw32-gcc
           make -C tests/opl clean
+          make -C tests/sight clean
+          make -C tests/sight all CC=x86_64-w64-mingw32-gcc
+          make -C tests/sight clean
+          make -C tests/sight all CC=i686-w64-mingw32-gcc
+          make -C tests/sight clean
 
       - name: Rebuild under ASan/UBSan
         run: |
@@ -104,6 +110,8 @@ jobs:
         run: |
           make -C tests/sound_unit clean
           make -C tests/sound_unit check SAN=address,undefined
+          make -C tests/sight clean
+          make -C tests/sight check SAN=address,undefined
           make -C tests/sound clean
           make -C tests/sound check SAN=address,undefined IWAD=$PWD/tests/load_no_frame/freedoom1.wad
 

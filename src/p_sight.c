@@ -246,6 +246,270 @@ static dbool   P_CrossBSPNode(int bspnum)
     return P_CrossBSPNode_PrBoom(bspnum);
 }
 
+#ifndef MEMORY_LOW
+/* What a line of sight asks of the map, in the order it is asked for: the
+ * segs, lines, vertices and sectors it is spread over are each somewhere
+ * else, and all but the sectors' heights hold still.  Every test a line is
+ * put to can only let it off or have it block, so they may come in any
+ * order, a line may be met twice, and one that never blocks may be left
+ * out: the answer is that of P_CrossBSPNode. */
+typedef struct
+{
+  fixed_t x1, y1, x2, y2;
+  int front, back;                 /* sectors; no back: a wall */
+} sightline_t;
+
+typedef struct
+{
+  divline_t part;
+  int child[2];                    /* a node, or SIGHT_SUB and a subsector */
+} sightnode_t;
+
+#define SIGHT_SUB   0x40000000
+#define SIGHT_CLEAR (-1)           /* nothing in there blocks any sight */
+
+static sightline_t *sight_lines;
+static int         *sight_first;   /* by subsector, and one past the last */
+static sightnode_t *sight_nodes;
+static int          sight_root;
+static int         *sight_sub;     /* by line, the subsector it is there for */
+/* the node that a node, and past those a subsector, is a child of, and in
+ * the lowest bit which: -1 for the root */
+static int         *sight_above;
+
+/* What was last in a looker's way, which most often is again: a wall, or
+ * the floor and the ceiling that left nothing between them.  It is no more
+ * than where to look first: any lines may be in here. */
+#define SIGHT_HINTS 4096           /* a power of two */
+typedef struct { int line[2]; } sighthint_t;
+static sighthint_t  sight_hint[SIGHT_HINTS];
+static sighthint_t  sight_shut;    /* what P_SightLines has found so far */
+
+void P_FreeSight(void)
+{
+  sight_lines = NULL;              /* it was the level's memory */
+}
+
+void P_InitSight(void)
+{
+  int i, j, k, n = 0;
+
+  P_FreeSight();
+  if (numnodes <= 0)
+    return;
+  sight_first = Z_Malloc((numsubsectors + 1) * sizeof(*sight_first), PU_LEVEL, 0);
+  sight_nodes = Z_Malloc(numnodes * sizeof(*sight_nodes), PU_LEVEL, 0);
+  sight_lines = Z_Malloc((numsegs + 1) * sizeof(*sight_lines), PU_LEVEL, 0);
+  sight_sub   = Z_Malloc((numsegs + 1) * sizeof(*sight_sub), PU_LEVEL, 0);
+  sight_above = Z_Malloc((numnodes + numsubsectors) * sizeof(*sight_above), PU_LEVEL, 0);
+  memset(sight_hint, -1, sizeof(sight_hint));
+  for (i = 0; i < numsubsectors; i++)
+  {
+    const seg_t *seg = segs + subsectors[i].firstline;
+    sight_first[i] = n;
+    for (j = 0; j < subsectors[i].numlines; j++)
+    {
+      const line_t *line = seg[j].linedef;
+      sightline_t *l = sight_lines + n;
+      dbool two;
+      if (!line)
+        continue;
+      two = (line->flags & ML_TWOSIDED) && seg[j].backsector;
+      if (two && seg[j].frontsector == seg[j].backsector)
+        continue;
+      for (k = 0; k < j && seg[k].linedef != line; k++)
+        ;
+      if (k < j)
+        continue;
+      l->x1    = line->v1->x;
+      l->y1    = line->v1->y;
+      l->x2    = line->v2->x;
+      l->y2    = line->v2->y;
+      l->front = (int)(seg[j].frontsector - sectors);
+      l->back  = two ? (int)(seg[j].backsector - sectors) : -1;
+      sight_sub[n++] = i;
+    }
+  }
+  sight_first[i] = n;
+  /* children come before their parents */
+  for (i = 0; i < numnodes; i++)
+  {
+    const node_t *node = nodes + i;
+    sightnode_t *s = sight_nodes + i;
+    s->part = *(const divline_t *)node;
+    for (j = 0; j < 2; j++)
+    {
+      int c = node->children[j];
+      if (c & NF_SUBSECTOR)
+      {
+        c = c == -1 ? 0 : c & ~NF_SUBSECTOR;
+        sight_above[numnodes + c] = i << 1 | j;
+        s->child[j] = sight_first[c] == sight_first[c + 1] ? SIGHT_CLEAR : c | SIGHT_SUB;
+      }
+      else if (c >= i)
+      {
+        /* nodes in an order of their own */
+        P_FreeSight();
+        return;
+      }
+      else
+      {
+        sight_above[c] = i << 1 | j;
+        s->child[j] = sight_nodes[c].child[0] == SIGHT_CLEAR
+          && sight_nodes[c].child[1] == SIGHT_CLEAR ? SIGHT_CLEAR : c;
+      }
+    }
+  }
+  sight_root = numnodes - 1;
+  sight_above[sight_root] = -1;
+}
+
+/* P_DivlineSide for the line of sight, whose dx and dy are the same for
+ * all it is asked of */
+static INLINE int P_StraceSide(fixed_t x, fixed_t y, int dx, int dy)
+{
+  int right = ((y - los.strace.y) >> FRACBITS) * dx;
+  int left  = ((x - los.strace.x) >> FRACBITS) * dy;
+  return right < left ? 0 : right == left ? 2 : 1;
+}
+
+/* The lines from l to end: FALSE when one blocks the sight. */
+static dbool P_SightLines(const sightline_t *l, const sightline_t *end)
+{
+  const int slant  = los.strace.dx && los.strace.dy;
+  const int dx     = los.strace.dx >> FRACBITS, dy = los.strace.dy >> FRACBITS;
+  const dbool box  = !demo_compatibility;
+
+  for (; l != end; l++)
+  {
+    const sector_t *front, *back;
+    fixed_t opentop = 0, openbottom = 0, frac, slope;
+    divline_t divl;
+
+    if (box && ((l->x1 > los.bbox[BOXRIGHT] && l->x2 > los.bbox[BOXRIGHT])
+          || (l->x1 < los.bbox[BOXLEFT] && l->x2 < los.bbox[BOXLEFT])
+          || (l->y1 > los.bbox[BOXTOP] && l->y2 > los.bbox[BOXTOP])
+          || (l->y1 < los.bbox[BOXBOTTOM] && l->y2 < los.bbox[BOXBOTTOM])))
+      continue;
+    if (slant ? P_StraceSide(l->x1, l->y1, dx, dy) == P_StraceSide(l->x2, l->y2, dx, dy)
+              : P_DivlineSide(l->x1, l->y1, &los.strace) == P_DivlineSide(l->x2, l->y2, &los.strace))
+      continue;
+    divl.x  = l->x1;
+    divl.y  = l->y1;
+    divl.dx = l->x2 - l->x1;
+    divl.dy = l->y2 - l->y1;
+    if (P_DivlineSide(los.strace.x, los.strace.y, &divl) == P_DivlineSide(los.t2x, los.t2y, &divl))
+      continue;
+    if (l->back < 0)
+    {
+      sight_shut.line[0] = (int)(l - sight_lines);
+      sight_shut.line[1] = -1;
+      return FALSE;
+    }
+
+    front = sectors + l->front;
+    back  = sectors + l->back;
+    if (front->floorheight == back->floorheight && front->ceilingheight == back->ceilingheight)
+      continue;
+    opentop    = MIN(front->ceilingheight, back->ceilingheight);
+    openbottom = MAX(front->floorheight, back->floorheight);
+    if (opentop >= los.maxz && openbottom <= los.minz)
+      continue;
+    if (openbottom >= opentop || opentop < los.minz || openbottom > los.maxz)
+    {
+      sight_shut.line[0] = (int)(l - sight_lines);
+      sight_shut.line[1] = -1;
+      return FALSE;
+    }
+
+    frac = (compatibility_level == prboom_5_compatibility || compatibility_level == prboom_6_compatibility)
+      ? P_InterceptVector2(&los.strace, &divl) : P_InterceptVector(&los.strace, &divl);
+    if (front->floorheight != back->floorheight)
+    {
+      slope = FixedDiv(openbottom - los.sightzstart, frac);
+      if (slope > los.bottomslope)
+      {
+        los.bottomslope    = slope;
+        sight_shut.line[0] = (int)(l - sight_lines);
+      }
+    }
+    if (front->ceilingheight != back->ceilingheight)
+    {
+      slope = FixedDiv(opentop - los.sightzstart, frac);
+      if (slope < los.topslope)
+      {
+        los.topslope       = slope;
+        sight_shut.line[1] = (int)(l - sight_lines);
+      }
+    }
+    if (los.topslope <= los.bottomslope)
+      return FALSE;
+  }
+  return TRUE;
+}
+
+/* Whether P_SightNode comes to a subsector, short of being stopped: it is
+ * on the way at every node above it. */
+static dbool P_SightMeets(int sub)
+{
+  int up;
+  for (up = sight_above[numnodes + sub]; up >= 0; up = sight_above[up >> 1])
+  {
+    const divline_t *part = &sight_nodes[up >> 1].part;
+    int side = P_DivlineSide(los.strace.x, los.strace.y, part) & 1;
+    if (side != (up & 1) && side == P_DivlineSide(los.t2x, los.t2y, part))
+      return FALSE;
+  }
+  return TRUE;
+}
+
+static dbool P_SightNode(int num)
+{
+  while (num != SIGHT_CLEAR)
+  {
+    const sightnode_t *s;
+    int side, side2;
+    if (num & SIGHT_SUB)
+    {
+      num &= ~SIGHT_SUB;
+      return P_SightLines(sight_lines + sight_first[num], sight_lines + sight_first[num + 1]);
+    }
+    s     = sight_nodes + num;
+    side  = P_DivlineSide(los.strace.x, los.strace.y, &s->part) & 1;
+    side2 = P_DivlineSide(los.t2x, los.t2y, &s->part);
+    if (side != side2)
+    {
+      if (!P_SightNode(s->child[side]))
+        return FALSE;
+      side ^= 1;
+    }
+    num = s->child[side];
+  }
+  return TRUE;
+}
+
+static dbool P_SightTrace(const mobj_t *looker)
+{
+  sighthint_t *hint = &sight_hint[((size_t)looker >> 4 ^ (size_t)looker >> 14) & (SIGHT_HINTS - 1)];
+  const los_t keep = los;
+  int i, open = 1;
+  sight_shut.line[0] = sight_shut.line[1] = -1;
+  for (i = 0; i < 2 && open; i++)
+    if (hint->line[i] >= 0)
+      open = P_SightLines(sight_lines + hint->line[i], sight_lines + hint->line[i] + 1);
+  /* all it took are lines P_SightNode comes to */
+  if (!open && (sight_shut.line[0] < 0 || P_SightMeets(sight_sub[sight_shut.line[0]]))
+      && (sight_shut.line[1] < 0 || P_SightMeets(sight_sub[sight_shut.line[1]])))
+    return FALSE;
+  los = keep;
+  sight_shut.line[0] = sight_shut.line[1] = -1;
+  if (P_SightNode(sight_root))
+    return TRUE;
+  *hint = sight_shut;
+  return FALSE;
+}
+#endif
+
 //
 // P_CheckSight
 // Returns TRUE
@@ -328,6 +592,12 @@ dbool   P_CheckSight(mobj_t *t1, mobj_t *t2)
     los.maxz = INT_MAX; los.minz = INT_MIN;
   }
 
+#ifndef MEMORY_LOW
+  /* polyobjects take their segs with them; LxDoom's nodes had their own
+   * way of telling the sides */
+  if (sight_lines && !po_NumPolyobjs && compatibility_level != lxdoom_1_compatibility)
+    return P_SightTrace(t1);
+#endif
   // the head node is the last node output
   return P_CrossBSPNode(numnodes-1);
 }

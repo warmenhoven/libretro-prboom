@@ -3340,6 +3340,8 @@ void P_SetupLevel(int episode, int map, int playermask, skill_t skill)
    again = P_SameSetup(lumpnum, gl_lumpnum, episode, map, skill);
    if (!again)
       P_DropMap();
+   if (!kept.copy)
+      P_FreeSight();
 
    if (kept.copy)
    {
@@ -3509,6 +3511,8 @@ void P_SetupLevel(int episode, int map, int playermask, skill_t skill)
    // http://www.doomworld.com/vb/showthread.php?s=&postid=627257#post627257
    if (compatibility_level>=lxdoom_1_compatibility || M_CheckParm("-force_remove_slime_trails") > 0)
       P_RemoveSlimeTrails();    // killough 10/98: remove slime trails from wad
+
+   P_InitSight();
 
    /* a UDMF map's text has its things too, and is read again */
    if (p_loading_state && !udmf_level)

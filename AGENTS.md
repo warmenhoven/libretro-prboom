@@ -357,6 +357,15 @@ monster does each tic may walk a list that grows with how many there are.
   unlinks one from its class goes through `P_UnlinkThinkerClass`, and code
   that makes one a friend without `P_UpdateThinker` sets `stray_friends`.
 
+- **A line of sight is asked of packed lines** (`P_InitSight`): the lines
+  that can block one, by subsector, and the nodes without the branches that
+  have none. They are made at a level's load, of what does not change in
+  play; anything new that moves a wall, turns it two-sided or gives it other
+  sectors has to be left to `P_CrossBSPNode`, as polyobjects are. What shut
+  a monster's sight the last time is tried first (`sight_hint`) and counts
+  only where the walk would have come to it, so it is never the reason for
+  an answer. `tests/sight` holds the answers against the walk's.
+
 ## Sound (libretro/libretro_sound.c, libretro/snd_mix.h)
 
 One frame of sound is mixed into one float accumulator and written once
